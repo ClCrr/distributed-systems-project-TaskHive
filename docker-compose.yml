@@ -1,0 +1,46 @@
+services:
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 5
+
+  api:
+    build: .
+    command: uvicorn src.api:app --host 0.0.0.0 --port 8000
+    ports:
+      - "8000:8000"
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  worker-1:
+    build: .
+    command: python -m src.worker
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - WORKER_ID=worker-1
+      - VISIBILITY_TIMEOUT_MS=10000
+      - MAX_ATTEMPTS=3
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  worker-2:
+    build: .
+    profiles: ["multi"]
+    command: python -m src.worker
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - WORKER_ID=worker-2
+      - VISIBILITY_TIMEOUT_MS=10000
+      - MAX_ATTEMPTS=3
+    depends_on:
+      redis:
+        condition: service_healthy
