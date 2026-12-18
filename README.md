@@ -1,93 +1,141 @@
-# Proyecto integrador — Sistemas Distribuidos
+# TaskHive
 
-Esta base contiene las instrucciones, escenarios asignados, plantillas y entornos de desarrollo para el proyecto integrador del curso. **No contiene una solución de referencia.** Cada alumno trabajará en su propio fork y resolverá solamente el escenario que le corresponde.
+Prototipo minimalista de ejecución distribuida de tareas seguras en Python. Recibe trabajos de un catálogo cerrado de operaciones, los reparte entre trabajadores independientes y permite rastrear qué trabajador atendió cada tarea y cómo se recupera ante fallos o reintentos.
 
-## Cómo empezar
+## 1. El problema y quién lo experimenta
 
-1. En GitHub, crea tu propio **fork** de [`jrenewhite/distributed-systems-project-base`](https://github.com/jrenewhite/distributed-systems-project-base). No trabajes directamente en el repositorio fuente.
-2. Clona tu fork y abre esa carpeta en VS Code.
-3. Elige un solo Dev Container de la tabla siguiente. En VS Code ejecuta **Dev Containers: Reopen in Container** y selecciona el entorno de tu lenguaje. También puedes iniciarlo con la instrucción de terminal indicada.
-4. Trabaja en tu fork, registra decisiones y evidencia con las plantillas y conserva instrucciones que permitan reproducir tu solución.
+**Quién lo experimenta:** Un equipo de desarrollo o un servicio backend que recibe peticiones de clientes con cargas mixtas (algunas rápidas y otras intensivas en CPU) y necesita ejecutarlas de forma asíncrona, segura y trazable.
 
-No se crean cinco repositorios de proyectos por escenario: hay una sola base y cada alumno crea su propio fork.
+**El problema central:**
+1. **Trazabilidad:** Saber exactamente qué trabajador procesó cada tarea y en qué intento se completó.
+2. **Fallos y reintentos:** Garantizar que una tarea no se pierda si un trabajador muere a mitad de ejecución, y distinguir un **reintento del cliente** (no duplicar trabajo) de una **tarea nueva**.
+3. **Seguridad:** Evitar la ejecución de código arbitrario enviado por clientes (`eval`, `exec`, scripts o deserialización insegura).
 
-## Entornos disponibles
+---
 
-Cada Dev Container tiene su propio runtime y Dockerfile. Se construye e inicia únicamente el entorno seleccionado; los otros cuatro no se levantan.
+## 2. Por qué distribuir (y comparación con una alternativa centralizada)
 
-| Lenguaje | Entorno | Versiones base | Inicio desde la raíz del repositorio |
-| --- | --- | --- | --- |
-| Python | `python` | Python 3.12 | `devcontainer up --workspace-folder . --config .devcontainer/python/devcontainer.json` |
-| Java | `java` | JDK 21, Maven 3.10.2 | `devcontainer up --workspace-folder . --config .devcontainer/java/devcontainer.json` |
-| JavaScript | `javascript` | Node.js 26 LTS, npm incluido | `devcontainer up --workspace-folder . --config .devcontainer/javascript/devcontainer.json` |
-| C# | `csharp` | .NET SDK 10 LTS | `devcontainer up --workspace-folder . --config .devcontainer/csharp/devcontainer.json` |
-| Go | `go` | Go 1.27.4 | `devcontainer up --workspace-folder . --config .devcontainer/go/devcontainer.json` |
+### Alternativa centralizada razonable
+Un único servicio FastAPI en un solo contenedor que procesa las tareas en segundo plano (`BackgroundTasks` o hilos en memoria) y guarda el estado en un diccionario o archivo SQLite local.
 
-Se necesita Docker Engine/Desktop y VS Code con la extensión Dev Containers, o bien Docker y Dev Container CLI para usar los comandos. El contenedor de desarrollo incluye el runtime elegido, Git, Make, `curl`, `jq`, utilidades DNS, `protoc`, `grpcurl` y Docker CLI con Compose v2. Docker Compose servirá para levantar procesos, proxies, colas, workers u otros servicios que requiera la arquitectura que diseñes; no se inicia ninguna arquitectura de ejemplo automáticamente.
+* **Dónde funciona bien:** Cargas bajas, tareas muy cortas y escenarios donde perder tareas en curso tras un reinicio es aceptable.
+* **Dónde falla:**
+  * El GIL de Python limita el paralelismo real en tareas intensivas de CPU.
+  * Si el proceso se cae o se reinicia, las tareas en curso se pierden sin recuperación automática.
+  * No es posible agregar capacidad de cómputo sin escalar verticalmente el único nodo.
 
-Las bibliotecas y generadores específicos del proyecto se agregan con el administrador del lenguaje elegido (pip, Maven, npm, NuGet o módulos Go). El JDK proporciona Java RMI. COM/DCOM, CORBA/IDL, LVS, Beowulf, GridEngine y Slurm se estudian como tecnologías históricas o comparativas y no se requieren como SDKs dentro de los cinco entornos.
+### Qué necesidad resuelve la distribución en TaskHive
+TaskHive separa el sistema en tres piezas simples comunicadas por red interna de Docker: **API coordinadora** (FastAPI), **cola/estado** (Redis Streams) y **trabajadores independientes** (`worker-1`, `worker-2`).
 
-Para comprobar herramientas desde un Dev Container ya iniciado:
+| Aspecto | Alternativa centralizada (1 proceso) | TaskHive distribuido (API + Redis + Workers) |
+| :--- | :--- | :--- |
+| **Paralelismo CPU en Python** | Limitado por el GIL en un solo proceso | Real: cada worker es un proceso/contenedor independiente |
+| **Caída de un trabajador** | Se pierden las tareas en ejecución | Otro worker reclama la tarea pendiente (`XAUTOCLAIM`) |
+| **Trazabilidad** | Todo ocurre en el mismo proceso | Cada intento registra `worker_id`, estado y tiempos |
+| **Costo operativo** | Mínimo (1 contenedor, sin red interna) | Mayor: latencia de red, serialización y gestión de timeouts |
 
+**Tipos de tareas seguras (catálogo cerrado / allowlist):**
+* `prime_count`: cuenta números primos hasta un límite acotado (carga intensiva en CPU para evidenciar paralelismo).
+* `text_stats`: calcula conteo de palabras y hash SHA-256 de un texto acotado (carga ligera para evidenciar el costo fijo de distribución).
+
+**Distinción entre tarea nueva y reintento:**
+* **Reintento del cliente:** se controla con la cabecera `Idempotency-Key`. Si se repite con el mismo payload, la API devuelve el `task_id` original sin encolar trabajo nuevo.
+* **Reintento por fallo interno:** si un worker cae antes de confirmar (`XACK`), otro worker reclama el mismo mensaje tras el *visibility timeout*, conserva el mismo `task_id` e incrementa el contador de intentos (`attempt`).
+
+---
+
+## 3. Cómo ejecutarlo (comandos reproducibles)
+
+### Prerrequisitos
+* Docker Engine / Docker Desktop con Compose v2 (o entorno Dev Container del curso).
+* `make`, `curl` y `jq` (incluidos en el contenedor de desarrollo).
+
+### Iniciar la solución
 ```bash
-./scripts/check-tooling.sh python
-./scripts/smoke-network.sh
+# Modo 1 trabajador (línea base centralizada/única)
+make up-single
+
+# Modo distribuido (2 trabajadores: worker-1 y worker-2)
+make up-multi
 ```
 
-Cambia `python` por `java`, `javascript`, `csharp` o `go` según el entorno que levantaste. La prueba de red usa una red Compose local temporal y se limpia al terminar.
+### Probar la operación básica manualmente
+```bash
+# 1. Enviar una tarea segura con clave de idempotencia
+curl -s -X POST http://localhost:8000/tasks \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: demo-001" \
+  -d '{"type": "prime_count", "payload": {"limit": 200000}}' | jq
 
-## Asignaciones y escenarios
+# 2. Consultar estado, worker asignado e historial de intentos
+curl -s http://localhost:8000/tasks/<TASK_ID> | jq
+```
 
-Las iniciales identifican la elección indicada para cada estudiante. La base contiene cinco escenarios elegidos; cada fork conserva este índice, pero cada alumno debe desarrollar solo el escenario asignado a sus iniciales.
+### Ejecutar pruebas y experimentos reproducibles
+```bash
+# Pruebas automatizadas (contratos, rechazo de código/tipos inválidos e idempotencia)
+make test
 
-| Iniciales | Escenario |
-| --- | --- |
-| CCH | [TaskHive](scenarios/escenario-10-taskhive.pdf) |
-| DDJNE | [Webflix](scenarios/escenario-09-webflix.pdf) |
-| AEFG | [UniEventos](scenarios/escenario-08-unieventos.pdf) |
-| JERG | [CaféNube](scenarios/escenario-02-cafenube.pdf) |
-| JALC | [LabTrack](scenarios/escenario-06-labtrack.pdf) |
+# Comparativa de rendimiento: 1 worker vs 2 workers
+make bench-single
+make bench-multi
 
-### CCH — TaskHive: asignación y seguimiento de trabajos
+# Simular fallo controlado matando worker-1 en ejecución
+make kill-worker1
+```
 
-Diseña un prototipo que reciba tareas seguras de dos tipos, las distribuya entre al menos dos trabajadores y permita consultar el estado y resultado de cada tarea por su identidad. El problema central es saber qué trabajador atendió cada trabajo y qué ocurre si falla o se reintenta. Define cómo se distingue un reintento de una tarea nueva y cómo se evita ejecutar código arbitrario. Una comparación entre un trabajador único y varios trabajadores puede mostrar cuándo la distribución ayuda y qué costo agrega.
+### Limpiar el entorno
+```bash
+# Detiene contenedores y borra volúmenes/estado de Redis para reiniciar limpio
+make down
+```
 
-### DDJNE — Webflix: procesamiento reproducible de archivos
+---
 
-Diseña un proceso que tome un lote pequeño de archivos sintéticos, aplique una transformación determinista y reúna resultados identificables. Compara una ejecución centralizada con una ejecución en varios workers y mide el tiempo o capacidad con un procedimiento repetible. Considera qué sucede cuando se interrumpe un archivo y cómo se registran los trabajos incompletos. No uses material con copyright ni implementes una plataforma de streaming; no se requiere codificación real de video.
+## 4. Evidencia y conclusiones
 
-### AEFG — UniEventos: cupo limitado con solicitudes concurrentes
+> Completar con los datos obtenidos en tu máquina al ejecutar `experiments/`.
 
-Simula un evento de aforo fijo y recibe solicitudes concurrentes de reservación. El problema es preservar el cupo disponible bajo concurrencia y responder con claridad si una solicitud queda confirmada o rechazada. Demuestra que las reservas confirmadas nunca superan el aforo y define el resultado de repetir la misma solicitud después de un timeout. No se requieren pagos, boletos ni datos personales reales.
+### Experimento 1: 1 worker vs. 2 workers
+| Carga | Workers | Tiempo total (s) | Throughput (tareas/s) | Distribución (w1 / w2) |
+| :--- | :---: | :---: | :---: | :---: |
+| 20 × `prime_count` (`limit=250000`) | 1 | `[pendiente]` | `[pendiente]` | 20 / 0 |
+| 20 × `prime_count` (`limit=250000`) | 2 | `[pendiente]` | `[pendiente]` | `[pendiente]` |
+| 100 × `text_stats` (texto corto) | 1 | `[pendiente]` | `[pendiente]` | 100 / 0 |
+| 100 × `text_stats` (texto corto) | 2 | `[pendiente]` | `[pendiente]` | `[pendiente]` |
 
-### JERG — CaféNube: pedidos repetidos durante un pico
+### Experimento 2: Fallo controlado (`docker compose kill worker-1`)
+* **Evidencia esperada:** el intento 1 figura tomado por `worker-1` sin confirmación; tras `[X]` segundos de *visibility timeout*, `worker-2` reclama la tarea y la completa en el intento 2 conservando el mismo `task_id`.
+* **Logs y capturas completas:** ver [`experiments/02-controlled-failure.md`](experiments/02-controlled-failure.md).
 
-Simula un menú pequeño y una operación de recepción de pedidos con identificadores, además de una forma de consultar su estado. Genera un pico reproducible de solicitudes y reenvía deliberadamente una petición para estudiar cómo evitar que el mismo pedido se procese dos veces. Registra respuestas, tiempos y el efecto de una demora o interrupción. Pagos, inventario real y plataformas comerciales quedan fuera del alcance.
+### Qué permiten concluir estas mediciones
+* **Cuándo ayuda distribuir:** en tareas intensivas en CPU (`prime_count`), agregar un segundo worker reduce notablemente el tiempo total al ejecutar cómputo en paralelo fuera del GIL.
+* **Qué costo agrega:** en tareas muy rápidas (`text_stats`), el viaje de red HTTP + Redis + serialización domina el tiempo de respuesta, por lo que distribuir aporta poca o nula ganancia frente a un proceso único.
+* **Resiliencia:** el sistema tolera la caída abrupta de un worker sin perder la tarea, a cambio de un tiempo de espera igual al *visibility timeout*.
 
-### JALC — LabTrack: análisis asíncrono consultable
+---
 
-Diseña un flujo que acepte un trabajo de análisis determinista sobre datos sintéticos, lo asigne a uno o más workers y permita consultar su estado y resultado sin mantener una petición abierta durante todo el procesamiento. Simula la caída de un worker y explica si el trabajo se reintenta, se recupera o queda fallido; identifica qué pasa al repetir una solicitud. No uses muestras biológicas, datos médicos ni información personal.
+## 5. Límites, tradeoffs y aspectos fuera de alcance
 
-## Requisitos comunes
+### Costos y tradeoffs asumidos
+* **Entrega *at-least-once*:** si un worker completa el cálculo pero muere justo antes de enviar `XACK`, otro worker ejecutará la tarea una segunda vez. Como `prime_count` y `text_stats` son funciones puras (sin efectos secundarios externos), repetirlas es seguro.
+* **Latencia de recuperación:** la detección de fallos depende de un timeout fijo (`VISIBILITY_TIMEOUT_MS`); un valor muy bajo provoca falsos reintentos en tareas lentas, y uno muy alto retrasa la recuperación.
 
-El proyecto debe demostrar una necesidad concreta de distribución y comparar la propuesta con una alternativa centralizada razonable. La solución debe incluir:
+### Fallos conocidos / puntos únicos de fallo
+* **Redis como punto único de fallo (SPOF):** se usa una sola instancia de Redis en memoria (sin replicación ni cluster) para mantener el prototipo simple. Si Redis cae, la API responde `503` y el estado en memoria se pierde si no se habilita persistencia AOF.
+* **Sin límite de tasa (rate limiting):** un cliente puede saturar la cola si envía miles de peticiones simultáneas.
 
-- Al menos dos procesos o servicios independientes que se comuniquen por red.
-- Una operación remota observable con contrato, entradas, salidas y manejo de errores explicados.
-- Una propiedad distribuida pertinente al escenario: coordinación, mensajería, paralelismo, balanceo, escalabilidad o resiliencia. No es necesario implementar todas.
-- Al menos un fallo controlado, con evidencia de degradación, recuperación o límite observado.
-- Ejecución reproducible, pruebas, logs o métricas relevantes y una explicación de costos y tradeoffs.
+### Fuera de alcance en este prototipo
+* Autenticación, autorización y cifrado TLS entre servicios.
+* Auto-escalado dinámico de workers (el número de workers se define manualmente con perfiles de Docker Compose).
+* Paneles web de observabilidad (Prometheus/Grafana); las métricas se registran mediante logs estructurados y scripts en `experiments/`.
 
-Puedes elegir cualquiera de los cinco lenguajes soportados. No es necesario implementar COM/DCOM, RMI, CORBA, LVS o HPC en tu solución; esos temas se estudian en las sesiones correspondientes. Las plantillas de [`templates/`](templates/) son guías vacías, no respuestas.
+---
 
-## Estructura de tu fork
+## 6. Documentación del repositorio
 
-Se recomienda mantener en la raíz un `README.md` con el problema, cómo ejecutar y probar la solución, y enlaces a:
-
-- `architecture.md`: diagrama y recorrido de una operación.
-- `decisions/`: decisiones técnicas y alternativa centralizada considerada.
-- `experiments/`: mediciones, configuraciones y observaciones.
-- `tests/`: comprobaciones reproducibles.
-- `AI_USAGE.md`: declaración breve del apoyo de IA, revisión y decisiones verificadas.
-
-Copia las plantillas que necesites desde [`templates/`](templates/) y adáptalas a tu caso. No hay una arquitectura, base de datos, cola, proxy o framework obligatorio. Las fechas, modalidad de entrega y rúbrica final se comunicarán por separado.
+* [`architecture.md`](architecture.md): diagrama de componentes, contrato HTTP y recorrido paso a paso de una operación.
+* [`decisions/`](decisions/): registros de decisiones técnicas (ADR) y análisis de la alternativa centralizada.
+* [`experiments/`](experiments/): scripts de carga, configuraciones y observaciones registradas.
+* [`tests/`](tests/): pruebas automatizadas reproducibles.
+* [`AI_USAGE.md`](AI_USAGE.md): declaración breve del uso de IA, revisión y decisiones verificadas.
